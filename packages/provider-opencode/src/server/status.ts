@@ -1,14 +1,13 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import {
-  ProviderDriverKind,
-  type ModelCapabilities,
-  type ProviderOptionDescriptor,
-  type ServerProvider,
-  type ServerProviderModel,
-  type ServerProviderSkill,
-  type ServerProviderSlashCommand,
-  settingsSecretLiteral,
-} from "@t3tools/contracts";
+import type { ModelCapabilities, ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProvider,
+  ServerProviderModel,
+  ServerProviderSkill,
+  ServerProviderSlashCommand,
+} from "@t3tools/contracts/server";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
@@ -37,7 +36,7 @@ import {
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import type { ProbedOpenCode } from "./versionProbe.ts";
 import type { Agent, ProviderListResponse } from "@opencode-ai/sdk/v2";
-import { ServiceUnavailableError } from "@opencode/protocol/errors";
+import * as Predicate from "effect/Predicate";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
 
 const OPENCODE_PRESENTATION = {
@@ -216,7 +215,7 @@ function inferDefaultVariant(
   return undefined;
 }
 
-/** Without an inferable default, a Default choice lets the user go back to sending no variant. */
+/** The Default choice sends no variant, so a user who picked a level can return to OpenCode's own default. */
 function openCodeVariantDescriptors(
   providerID: string,
   variants: ReadonlyArray<string>,
@@ -233,11 +232,8 @@ function openCodeVariantDescriptors(
       id: "variant",
       label: "Reasoning",
       type: "select",
-      options:
-        inferred === undefined
-          ? [{ id: DEFAULT_VARIANT_CHOICE_ID, label: "Default" }, ...options]
-          : options,
-      currentValue: inferred ?? DEFAULT_VARIANT_CHOICE_ID,
+      options: [{ id: DEFAULT_VARIANT_CHOICE_ID, label: "Default" }, ...options],
+      currentValue: DEFAULT_VARIANT_CHOICE_ID,
     },
   ];
 }
@@ -341,8 +337,11 @@ function markOpenCodeLegacy(
     readonly release: OpenCodeRelease;
   }>,
 ): Array<ServerProviderModel> {
-  const familyKey = ({ providerID, family }: OpenCodeRelease) =>
-    family ? `${providerID}/${family}` : undefined;
+  const familyKey = ({ providerID, id, family }: OpenCodeRelease) => {
+    // OpenRouter dates a rotating alias by its creation, even when its target changes.
+    if (providerID === "openrouter" && id.startsWith("~")) return undefined;
+    return family ? `${providerID}/${family}` : undefined;
+  };
   const active = new Map<
     string,
     Array<{ readonly released: number; readonly line: string; readonly price: string | undefined }>
@@ -531,6 +530,8 @@ export interface OpenCode2Model extends OpenCodeRelease {
   readonly name: string;
   readonly providerName?: string;
   readonly variants: ReadonlyArray<{ readonly id: string }>;
+  /** The model OpenCode itself would start a session with. */
+  readonly isDefault?: boolean | undefined;
 }
 
 // Sub-provider names distinguish overlapping catalog entries.
@@ -553,6 +554,11 @@ const catalogFingerprint = (models: ReadonlyArray<OpenCode2Model>) =>
         model.name,
         model.providerName,
         model.variants.map((variant) => variant.id).toSorted(),
+        model.family,
+        model.released,
+        model.deprecated,
+        model.price,
+        model.isDefault,
       ]),
     )
     .toSorted()
@@ -561,11 +567,12 @@ const catalogFingerprint = (models: ReadonlyArray<OpenCode2Model>) =>
 // A cold OpenCode 2.2.5 503s model reads for about a minute while its location plugins activate.
 const PLUGIN_ACTIVATION_DEADLINE = "2 minutes";
 
-const isServiceUnavailable = Schema.is(ServiceUnavailableError);
 const isActivatingPlugins = (error: unknown): boolean =>
   OpenCodeRuntime.isOpenCodeRuntimeError(error)
     ? isActivatingPlugins(error.cause)
-    : isServiceUnavailable(error) && error.service === "plugin";
+    : Predicate.isObject(error) &&
+      error._tag === "ServiceUnavailableError" &&
+      error.service === "plugin";
 
 /** A cold server can list a partial catalog; two agreeing reads reduce that startup race. */
 const settleOpenCode2Catalog = <E>(
@@ -662,7 +669,7 @@ interface WatchedCatalog {
  */
 export const makeOpenCode2CatalogWatch = Effect.fn(
   "OpencodeProviderStatus.makeOpenCode2CatalogWatch",
-)(function* () {
+)(function* (environment?: NodeJS.ProcessEnv) {
   const scope = yield* Effect.scope;
   const latest = yield* SubscriptionRef.make<ReadonlyArray<OpenCode2Model> | undefined>(undefined);
   const rescans = yield* Queue.unbounded<string, Cause.Done>();
@@ -678,8 +685,12 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
   const reread = (
     watched: WatchedCatalog,
     changed: (catalog: ReadonlyArray<OpenCode2Model>) => Effect.Effect<unknown>,
+    read: Effect.Effect<
+      ReadonlyArray<OpenCode2Model>,
+      OpenCodeRuntime.OpenCodeRuntimeError
+    > = watched.read,
   ) =>
-    watched.read.pipe(
+    read.pipe(
       Effect.flatMap((catalog) => {
         const fingerprint = catalog.length > 0 ? catalogFingerprint(catalog) : undefined;
         if (fingerprint === undefined || fingerprint === watched.previous) return Effect.void;
@@ -743,7 +754,21 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
             { concurrency: 4, discard: true },
           ),
         );
+        // A new server lists its startup snapshot first; nothing else reads it unless a check did.
+        const settleMachine = Effect.suspend(() => {
+          const machine = watching.machine;
+          return machine === undefined
+            ? Effect.void
+            : reread(
+                machine,
+                (catalog) => SubscriptionRef.set(latest, catalog),
+                readSettledOpenCode2Catalog(machine.read, environment).pipe(
+                  Effect.map(Option.getOrElse((): ReadonlyArray<OpenCode2Model> => [])),
+                ),
+              );
+        });
         const watch = subscribe.pipe(
+          Effect.tap(() => settleMachine),
           Effect.flatMap((events) =>
             events.pipe(
               Stream.filter((event) => event.type === "model.updated"),
@@ -801,23 +826,46 @@ export interface OpenCode2Workspace {
 }
 
 /**
- * Reading a location the server has not loaded boots its scan, and only reads after the scan's
- * `command.updated` plus `skill.updated` are complete; `scanned` must listen before `read`. A
- * loaded location listing no commands is still scanning. A location another caller booted
- * moments earlier lists as loaded with only built-ins, so `settled` waits out its scan first.
+ * Runs `onScanned` for each location whose scan ends, which OpenCode announces once, after loading
+ * the location, as `command.updated` plus `skill.updated`.
+ */
+export const followOpenCode2Scans = <E>(
+  events: Stream.Stream<
+    { readonly type: string; readonly location?: { readonly directory?: string } | undefined },
+    E
+  >,
+  onScanned: (directory: string) => Effect.Effect<void>,
+) => {
+  const pending = new Map<string, Set<string>>();
+  return events.pipe(
+    Stream.runForEach((event) => {
+      const directory = event.location?.directory;
+      if (directory === undefined) return Effect.void;
+      if (event.type !== "command.updated" && event.type !== "skill.updated") return Effect.void;
+      const seen = pending.get(directory) ?? new Set<string>();
+      pending.set(directory, seen.add(event.type));
+      if (seen.size < 2) return Effect.void;
+      pending.delete(directory);
+      return onScanned(directory);
+    }),
+    Effect.ignore,
+  );
+};
+
+/**
+ * Until its scan ends a location lists only built-ins, even once the server lists it as loaded,
+ * and nothing but the scan's end tells the two apart. Unless the caller saw that scan end, read to
+ * boot the location, wait for its scan (`scanned` must listen before `read`), and read again.
  */
 export const loadOpenCode2Workspace = Effect.fn("OpencodeProviderStatus.loadOpenCode2Workspace")(
   function* <E>(
     read: Effect.Effect<OpenCode2Workspace, E>,
     scanned: Effect.Effect<void>,
-    loaded: Effect.Effect<boolean>,
-    settled: Effect.Effect<void> = Effect.void,
+    sawScan: boolean,
     environment?: NodeJS.ProcessEnv,
   ) {
-    const wasLoaded = yield* loaded;
-    yield* settled;
     const first = yield* read;
-    if (wasLoaded && first.commands.length > 0) return first;
+    if (sawScan) return first;
     yield* scanned.pipe(
       Effect.timeoutOption(resolveProviderProbeTimeoutMs("opencode", 10_000, environment)),
     );
@@ -833,7 +881,8 @@ export function openCode2SkillsToServerProviderSkills(
       const description = trimOptional(skill.description);
       return {
         name: skill.id,
-        path: skill.path,
+        // Built-ins report a virtual `/builtin/<id>.md`; name them like OpenCode 1 so clients know no file exists.
+        path: skill.path === `/builtin/${skill.id}.md` ? `skill://${skill.id}` : skill.path,
         enabled: true,
         ...(skill.name === skill.id ? {} : { displayName: skill.name }),
         ...(description ? { description, shortDescription: description } : {}),
@@ -877,6 +926,9 @@ export function openCode2ProviderModels(
   settings: Pick<OpenCodeSettings, "customModels">,
   catalog: ReadonlyArray<OpenCode2Model>,
 ): ReadonlyArray<ServerProviderModel> {
+  // OpenCode lists newest first and falls back to its first text model, so without its answer
+  // the listed order beats the name sort below, which would put any "B..." model first.
+  const defaultModel = catalog.find((model) => model.isDefault) ?? catalog[0];
   return providerModelsFromSettings(
     markOpenCodeLegacy(
       catalog.map((model) => {
@@ -887,6 +939,7 @@ export function openCode2ProviderModels(
             name: model.name,
             ...(subProvider ? { subProvider } : {}),
             isCustom: false,
+            ...(model === defaultModel ? { isDefault: true } : {}),
             capabilities: openCode2ModelCapabilities(model),
           },
           release: model,
@@ -1070,13 +1123,12 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
   }) {
     // Preserve the helper's version even when its inventory request fails.
     version = server.version;
-    return yield* openCodeRuntime.loadOpenCodeInventory(
-      openCodeRuntime.createOpenCodeSdkClient({
-        baseUrl: server.url,
-        directory: cwd,
-        ...(server.serverPassword !== undefined ? { serverPassword: server.serverPassword } : {}),
-      }),
-    );
+    const client = yield* openCodeRuntime.createOpenCodeSdkClient({
+      baseUrl: server.url,
+      directory: cwd,
+      ...(server.serverPassword !== undefined ? { serverPassword: server.serverPassword } : {}),
+    });
+    return yield* openCodeRuntime.loadOpenCodeInventory(client);
   });
   const inventoryEffect = isExternalServer
     ? openCodeRuntime
